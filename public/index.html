@@ -1,0 +1,364 @@
+<!DOCTYPE html>
+<html lang="bn">
+<head>
+  <meta charset="UTF-8">
+  <title>DU Monopoly</title>
+  <style>
+    * { margin:0; padding:0; box-sizing:border-box; }
+    body { display:flex; font-family:'Arial', sans-serif; background:#2c3e50; color:white; }
+    #board-container { padding:10px; }
+    canvas { border-radius:10px; cursor:pointer; }
+    #sidebar { width:340px; background:#34495e; padding:15px; display:flex; flex-direction:column; gap:12px; overflow-y:auto; height:100vh; }
+    button { background:#3498db; color:white; border:none; padding:8px; border-radius:5px; cursor:pointer; margin:2px; }
+    button:disabled { background:#7f8c8d; cursor:not-allowed; }
+    .danger { background:#e74c3c; }
+    .success { background:#27ae60; }
+    #log { max-height:180px; overflow-y:auto; font-size:12px; background:#2c3e50; padding:5px; border-radius:5px; }
+    .log-entry { border-bottom:1px solid #3b5998; padding:2px 0; }
+    .modal { position:fixed; top:50%; left:50%; transform:translate(-50%,-50%); background:#1e2c3a; padding:15px; border-radius:12px; width:380px; display:none; flex-direction:column; gap:8px; z-index:1000; }
+    .modal input, .modal select { padding:5px; }
+  </style>
+</head>
+<body>
+  <div id="board-container">
+    <canvas id="board" width="600" height="600"></canvas>
+  </div>
+  <div id="sidebar">
+    <h2>DU Monopoly</h2>
+    <div>
+      <button id="join-btn">খেলায় যোগ দাও</button>
+      <button id="start-btn" disabled>খেলা শুরু</button>
+    </div>
+    <div>
+      <button id="roll-btn" disabled>🎲 ডাইস চালাও</button>
+      <button id="buy-btn" disabled>🛒 কেন</button>
+      <button id="auction-btn" disabled>🔨 অকশন</button>
+      <button id="build-btn" disabled>🏗️ নির্মাণ</button>
+      <button id="trade-btn" disabled>🤝 ট্রেড</button>
+      <button id="drop-btn" class="danger" disabled>🎓 ভার্সিটি ড্রপ</button>
+    </div>
+    <div id="dice-display" style="text-align:center;font-size:20px;"></div>
+    <div><b>খেলোয়াড়</b><div id="players-info"></div></div>
+    <div><b>সর্বশেষ ঘটনা</b><div id="log"></div></div>
+    <div id="auction-timer" style="display:none; color:#f1c40f;">⏳ অকশন শেষের সময়: <span id="timer">7</span> সেকেন্ড</div>
+    <button id="bid-btn" style="display:none;">💸 বিড করো</button>
+    <input type="number" id="bid-amount" placeholder="টাকার পরিমাণ" style="display:none;" min="1">
+  </div>
+
+  <!-- Space Detail Modal -->
+  <div id="space-modal" class="modal">
+    <h3 id="space-name"></h3>
+    <div id="space-info"></div>
+    <button id="close-space">বন্ধ</button>
+  </div>
+
+  <!-- Trade Modal -->
+  <div id="trade-modal" class="modal">
+    <h3>🤝 ট্রেড অফার</h3>
+    <label>পাঠান</label>
+    <select id="trade-partner"></select>
+    <label>আমার দেওয়া টাকা</label>
+    <input type="number" id="give-money" value="0">
+    <label>আমার চাওয়া টাকা</label>
+    <input type="number" id="want-money" value="0">
+    <label>আমার দেওয়া সম্পত্তি</label>
+    <select id="give-props" multiple></select>
+    <label>আমার চাওয়া সম্পত্তি</label>
+    <select id="want-props" multiple></select>
+    <label>জেল-পাস দেবো</label><input type="checkbox" id="give-jailcard">
+    <label>জেল-পাস চাই</label><input type="checkbox" id="want-jailcard">
+    <button id="send-trade" class="success">পাঠাও</button>
+    <button id="close-trade">বাতিল</button>
+  </div>
+
+  <script src="/socket.io/socket.io.js"></script>
+  <script>
+    const socket = io();
+    const canvas = document.getElementById('board');
+    const ctx = canvas.getContext('2d');
+    let game = { players:{}, spaces:[], currentTurn:0, order:[], freeParkingMoney:0, log:[], state:'waiting' };
+    let myId = null;
+    let animating = false;
+
+    // Coordinate mapping
+    function getCoords(i) {
+      if (i===0) return {x:520,y:520,w:80,h:80};
+      if (i>=1&&i<=9) return {x:520-i*50,y:520,w:50,h:80};
+      if (i===10) return {x:0,y:520,w:80,h:80};
+      if (i>=11&&i<=19) return {x:0,y:520-(i-10)*50,w:80,h:50};
+      if (i===20) return {x:0,y:0,w:80,h:80};
+      if (i>=21&&i<=29) return {x:80+(i-21)*50,y:0,w:50,h:80};
+      if (i===30) return {x:520,y:0,w:80,h:80};
+      if (i>=31&&i<=39) return {x:520,y:80+(i-31)*50,w:80,h:50};
+    }
+
+    function drawBoard() {
+      ctx.clearRect(0,0,600,600);
+      game.spaces.forEach((s,i)=>{
+        const c = getCoords(i);
+        if (!c) return;
+        ctx.fillStyle = '#ecf0f1';
+        ctx.fillRect(c.x,c.y,c.w,c.h);
+        ctx.strokeStyle = '#2c3e50';
+        ctx.strokeRect(c.x,c.y,c.w,c.h);
+        // Color bar
+        if (s.color) {
+          ctx.fillStyle = s.color;
+          ctx.fillRect(c.x,c.y,c.w,7);
+        }
+        // Owner tint
+        if (s.owner && game.players[s.owner]) {
+          ctx.fillStyle = game.players[s.owner].color;
+          ctx.globalAlpha = 0.3;
+          ctx.fillRect(c.x,c.y+7,c.w,c.h-7);
+          ctx.globalAlpha = 1;
+        }
+        // Name (two lines if long)
+        ctx.fillStyle = 'black';
+        ctx.font = '9px Arial';
+        ctx.textAlign = 'center';
+        let name = s.name;
+        if (name.length > 12) {
+          let mid = Math.floor(name.length/2);
+          let line1 = name.substring(0,mid);
+          let line2 = name.substring(mid);
+          ctx.fillText(line1, c.x+c.w/2, c.y+c.h/2-8);
+          ctx.fillText(line2, c.x+c.w/2, c.y+c.h/2+4);
+        } else {
+          ctx.fillText(name, c.x+c.w/2, c.y+c.h/2-4);
+        }
+        // Price
+        if (s.price) {
+          ctx.font = 'bold 9px Arial';
+          ctx.fillText('৳'+s.price, c.x+c.w/2, c.y+c.h-10);
+        }
+        // Buildings
+        if (s.type==='property' && s.owner) {
+          let bx = c.x+5, by = c.y+c.h-20;
+          if (s.cafeteria) {
+            ctx.fillStyle = '#e74c3c';
+            ctx.fillRect(bx,by,12,12);
+          } else if (s.buildings) {
+            for (let b=0; b<s.buildings; b++) {
+              ctx.fillStyle = '#f39c12';
+              ctx.fillRect(bx + b*8, by, 6, 10);
+            }
+          }
+        }
+        // Players on space
+        Object.values(game.players).filter(p=>!p.bankrupt&&p.position===i).forEach((p,idx)=>{
+          let px = c.x+c.w/2 + (idx%2===0?-12:12);
+          let py = c.y+c.h/2;
+          ctx.beginPath();
+          ctx.arc(px,py,10,0,2*Math.PI);
+          ctx.fillStyle = p.color;
+          ctx.fill();
+          ctx.strokeStyle = 'white';
+          ctx.lineWidth=2;
+          ctx.stroke();
+        });
+      });
+      // Free parking indicator
+      if (game.freeParkingMoney>0) {
+        let fc = getCoords(20);
+        ctx.fillStyle = '#f1c40f';
+        ctx.font = '10px Arial';
+        ctx.fillText('জমা: '+game.freeParkingMoney, fc.x+fc.w/2, fc.y+fc.h-5);
+      }
+    }
+
+    function updateUI() {
+      const player = game.players[myId];
+      const isMyTurn = game.order && game.order[game.currentTurn] === myId;
+      document.getElementById('roll-btn').disabled = !player || player.bankrupt || !isMyTurn || animating;
+      document.getElementById('buy-btn').disabled = !player || !isMyTurn || !canBuy();
+      document.getElementById('auction-btn').disabled = !player || !isMyTurn || !canAuction();
+      document.getElementById('build-btn').disabled = !player || !isMyTurn;
+      document.getElementById('trade-btn').disabled = !player || player.bankrupt;
+      document.getElementById('drop-btn').disabled = !player || player.bankrupt;
+      document.getElementById('start-btn').disabled = !(game.state==='waiting' && Object.keys(game.players).length>=2);
+      // Auction UI
+      if (game.auction) {
+        document.getElementById('auction-timer').style.display = 'block';
+        document.getElementById('bid-btn').style.display = 'inline-block';
+        document.getElementById('bid-amount').style.display = 'inline-block';
+      } else {
+        document.getElementById('auction-timer').style.display = 'none';
+        document.getElementById('bid-btn').style.display = 'none';
+        document.getElementById('bid-amount').style.display = 'none';
+      }
+      // Players info
+      let html = '';
+      for (let id in game.players) {
+        let p = game.players[id];
+        html += `<div><span style="display:inline-block;width:12px;height:12px;background:${p.color};border-radius:50%;margin-right:5px;"></span>${p.name} - ৳${p.money} ${p.bankrupt?'(ড্রপ)':''} ${p.inJail?'🔒':''}</div>`;
+      }
+      document.getElementById('players-info').innerHTML = html;
+      // Log
+      document.getElementById('log').innerHTML = game.log.map(l=>`<div class="log-entry">${l}</div>`).join('');
+    }
+
+    function canBuy() {
+      const p = game.players[myId];
+      if (!p) return false;
+      const s = game.spaces[p.position];
+      return s && (s.type==='property'||s.type==='station'||s.type==='utility') && !s.owner && p.money>=s.price;
+    }
+    function canAuction() {
+      const p = game.players[myId];
+      if (!p) return false;
+      const s = game.spaces[p.position];
+      return s && (s.type==='property'||s.type==='station'||s.type==='utility') && !s.owner;
+    }
+
+    // ---- Events ----
+    socket.on('update', state => {
+      game = state;
+      if (!myId) myId = socket.id;
+      drawBoard();
+      updateUI();
+    });
+
+    socket.on('diceResult', async data => {
+      document.getElementById('dice-display').innerHTML = `🎲 ${data.dice[0]} + ${data.dice[1]}`;
+      // Animation handled by server update
+    });
+
+    socket.on('auctionStart', data => {
+      game.auction = { pos: data.pos, time: data.time };
+      updateUI();
+    });
+    socket.on('auctionTick', time => {
+      document.getElementById('timer').innerText = time;
+    });
+    socket.on('auctionEnd', () => {
+      game.auction = null;
+      updateUI();
+    });
+    socket.on('auctionBid', data => {
+      // update UI
+    });
+
+    socket.on('tradeOffer', offer => {
+      if (offer.to !== myId) return;
+      if (confirm(`${game.players[offer.from]?.name} থেকে ট্রেড অফার! বিস্তারিত দেখতে চান?`)) {
+        openTradeModal(offer);
+      }
+    });
+
+    // ---- Click on board for space details ----
+    canvas.addEventListener('click', e => {
+      const rect = canvas.getBoundingClientRect();
+      const x = e.clientX - rect.left, y = e.clientY - rect.top;
+      for (let i=0; i<40; i++) {
+        const c = getCoords(i);
+        if (c && x>=c.x && x<=c.x+c.w && y>=c.y && y<=c.y+c.h) {
+          showSpaceInfo(i);
+          break;
+        }
+      }
+    });
+
+    function showSpaceInfo(index) {
+      const s = game.spaces[index];
+      if (!s) return;
+      document.getElementById('space-name').innerText = s.name;
+      let info = '';
+      if (s.type === 'property') {
+        info = `<b>ক্রয় মূল্য:</b> ৳${s.price}<br>`;
+        info += `<b>ভাড়া:</b> খালি: ৳${s.rent[0]}, ১ টং: ৳${s.rent[1]}, ২ টং: ৳${s.rent[2]}, ৩ টং: ৳${s.rent[3]}, ৪ টং: ৳${s.rent[4]}, ক্যাফেটেরিয়া: ৳${s.rent[5]}<br>`;
+        info += `<b>মর্টগেজ মূল্য:</b> ৳${Math.floor(s.price/2)}`;
+      } else if (s.type === 'station') {
+        info = `<b>ক্রয় মূল্য:</b> ৳${s.price}<br>ভাড়া: চত্বর সংখ্যা অনুযায়ী (১:২৫, ২:৫০, ৩:১০০, ৪:২০০)`;
+      } else if (s.type === 'utility') {
+        info = `<b>ক্রয় মূল্য:</b> ৳${s.price}<br>ভাড়া: ডাইস × ৪ (১টি) বা × ১০ (২টি)`;
+      } else {
+        info = 'এই ঘরে কোনো ক্রয়যোগ্য সম্পত্তি নেই।';
+      }
+      document.getElementById('space-info').innerHTML = info;
+      document.getElementById('space-modal').style.display = 'flex';
+    }
+    document.getElementById('close-space').addEventListener('click', ()=>{
+      document.getElementById('space-modal').style.display = 'none';
+    });
+
+    // Trade modal
+    function openTradeModal(offer) {
+      const modal = document.getElementById('trade-modal');
+      modal.style.display = 'flex';
+      const sel = document.getElementById('trade-partner');
+      sel.innerHTML = '';
+      for (let id in game.players) if (id!==myId) {
+        let opt = document.createElement('option'); opt.value=id; opt.text=game.players[id].name; sel.appendChild(opt);
+      }
+      const myProps = game.players[myId]?.properties||[];
+      document.getElementById('give-props').innerHTML = myProps.map(p=>`<option value="${p}">${game.spaces[p].name}</option>`).join('');
+      document.getElementById('want-props').innerHTML = '';
+      if (offer) {
+        document.getElementById('give-money').value = offer.offerMoney||0;
+        document.getElementById('want-money').value = offer.requestMoney||0;
+        document.getElementById('give-jailcard').checked = offer.offerJailCard||false;
+        document.getElementById('want-jailcard').checked = offer.requestJailCard||false;
+      }
+    }
+    document.getElementById('trade-btn').addEventListener('click', ()=>openTradeModal(null));
+    document.getElementById('close-trade').addEventListener('click', ()=>document.getElementById('trade-modal').style.display='none');
+    document.getElementById('send-trade').addEventListener('click', ()=>{
+      const to = document.getElementById('trade-partner').value;
+      socket.emit('trade', {
+        to,
+        offerMoney: +document.getElementById('give-money').value,
+        requestMoney: +document.getElementById('want-money').value,
+        offerProperties: Array.from(document.getElementById('give-props').selectedOptions).map(o=>+o.value),
+        requestProperties: Array.from(document.getElementById('want-props').selectedOptions).map(o=>+o.value),
+        offerJailCard: document.getElementById('give-jailcard').checked,
+        requestJailCard: document.getElementById('want-jailcard').checked
+      });
+      document.getElementById('trade-modal').style.display='none';
+    });
+
+    // Auction bid
+    document.getElementById('bid-btn').addEventListener('click', ()=>{
+      let amt = +document.getElementById('bid-amount').value;
+      if (amt && amt > 0) socket.emit('bid', amt);
+    });
+
+    // Buttons
+    document.getElementById('join-btn').addEventListener('click', ()=>{
+      let room = prompt('রুম কোড:');
+      if (room) socket.emit('join', room);
+    });
+    document.getElementById('start-btn').addEventListener('click', ()=>socket.emit('startGame'));
+    document.getElementById('roll-btn').addEventListener('click', ()=>socket.emit('roll'));
+    document.getElementById('buy-btn').addEventListener('click', ()=>socket.emit('buyProperty'));
+    document.getElementById('auction-btn').addEventListener('click', ()=>{
+      if (game.players[myId]) socket.emit('startAuction', game.players[myId].position);
+    });
+    document.getElementById('build-btn').addEventListener('click', ()=>{
+      let props = game.players[myId]?.properties.filter(p=>{
+        let s = game.spaces[p];
+        return s.type==='property' && canBuildHere(p);
+      });
+      if (!props?.length) return alert('কোনো নির্মাণযোগ্য সম্পত্তি নেই।');
+      let choice = prompt('নির্মাণ করার সম্পত্তির নম্বর:\n'+props.map((p,i)=>`${i+1}. ${game.spaces[p].name}`).join('\n'));
+      if (choice) socket.emit('build', props[+choice-1]);
+    });
+    document.getElementById('drop-btn').addEventListener('click', ()=>{
+      if (confirm('ভার্সিটি ড্রপ করবেন?')) socket.emit('dropOut');
+    });
+
+    function canBuildHere(pos) {
+      let s = game.spaces[pos];
+      let color = s.color;
+      let group = game.spaces.filter(sp=>sp.type==='property'&&sp.color===color);
+      let ownsAll = group.every(sp=>sp.owner===myId);
+      if (!ownsAll) return false;
+      let min = Math.min(...group.map(sp=>sp.buildings||0));
+      return (s.buildings||0) <= min && !s.cafeteria && game.players[myId].money >= s.buildCost;
+    }
+
+    // Initial draw
+    drawBoard();
+  </script>
+</body>
+</html>
